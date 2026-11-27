@@ -123,7 +123,12 @@ tareas programadas (el Vigía tiene dos). El **Analista X corre en
 `grok-4.7`** sobre el endpoint de xAI; el resto usa el modelo por defecto
 (`--default-model` para cambiarlo). Si lo volvés a correr, actualiza todo.
 
-Costo: tokens + USD 5 cada 1.000 posts leídos (ver precios de xAI). La
+**Noticias gratis:** `desk_news` lee RSS de Google News (EE. UU. y Argentina),
+Yahoo Finance y los filings de la SEC (EDGAR), sin clave y sin costo. Los
+roles lo usan primero y dejan `desk_x_search` para confirmar. La SEC pide un
+User-Agent descriptivo: podés definirlo en `SEC_USER_AGENT`.
+
+Costo de X: tokens + USD 5 cada 1.000 posts leídos (ver precios de xAI). La
 herramienta limita las rondas de búsqueda (`max_turns`) y devuelve el costo
 de cada llamada, que también queda anotado en el journal.
 
@@ -217,4 +222,4 @@ python scripts/backtest.py --symbols NVDA,MSFT --start 2019-01-01 --split 2024-0
 `desk_place_order`, `desk_raise_stop`, `desk_watch`, `desk_execute_stops`,
 `desk_sync_deposits`, `desk_snapshot`, `desk_performance`, `desk_save_plan`,
 `desk_get_plan`, `desk_add_note`, `desk_notes`, `desk_trades`,
-`desk_weekly_report`, `desk_x_search`, `desk_raw`.
+`desk_weekly_report`, `desk_news`, `desk_x_search`, `desk_raw`.

@@ -87,6 +87,16 @@ TOOLS = [
              "optimize": {"type": "object", "description": "grid: {param: [values]}"},
              "split": {"type": "string"}},
              "required": ["strategy", "symbols", "start"]}),
+    Tool(name="desk_news",
+         description="Free news from RSS: Google News (US and Argentina), Yahoo Finance headlines and SEC "
+                     "EDGAR filings (8-K, 10-Q...) for a ticker, or a free-text query. Newest first, "
+                     "deduplicated. No cost: use this first and desk_x_search only to confirm.",
+         inputSchema={"type": "object", "properties": {
+             "symbol": {"type": "string"}, "query": {"type": "string"},
+             "days": {"type": "number", "description": "lookback, default 3"},
+             "limit": {"type": "integer"},
+             "sources": {"type": "array", "items": {"type": "string",
+                                                    "enum": ["google", "google_ar", "yahoo", "sec"]}}}}),
     Tool(name="desk_x_search",
          description="Research X (Twitter) with Grok's server-side X search (xAI Responses API). Returns "
                      "Grok's answer, citation URLs and the cost in USD. Billed per post fetched: keep "
@@ -213,6 +223,10 @@ def _dispatch(name: str, a: dict):
         return d.broker.history(a["symbol"], start, end)
     if name == "desk_backtest":
         return _backtest(d, a)
+    if name == "desk_news":
+        from src.trading_desk.news import SOURCES, fetch_news
+        return fetch_news(a.get("symbol", ""), a.get("query", ""), days=float(a.get("days") or 3),
+                          limit=int(a.get("limit") or 25), sources=tuple(a.get("sources") or SOURCES))
     if name == "desk_x_search":
         from src.trading_desk.x_search import x_search
         res = x_search(a["query"], handles=a.get("handles"), exclude_handles=a.get("exclude_handles"),

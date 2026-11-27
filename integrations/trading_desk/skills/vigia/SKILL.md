@@ -18,7 +18,7 @@ Dos veces por día hábil: después de la apertura (~10:00 ET) y antes del cierr
 3. Si hay `missing_stop`: avisá urgente al Portfolio Manager (nota kind `alert`). Ninguna posición puede quedar sin stop.
 4. Si hay `target_hit`: avisá para que el Portfolio Manager decida si toma ganancia parcial y sube el stop.
 5. Si hay `in_buy_zone`: avisá con precio, zona y tesis de la candidata.
-6. Buscá noticias del día sobre cada posición (resultados, guidance, regulación, demandas, downgrades). Si alguna rompe la tesis, avisá aunque el precio todavía no se haya movido.
+6. Buscá noticias del día sobre cada posición con `desk_news` (symbol, days 1) (resultados, guidance, regulación, demandas, downgrades). Si alguna rompe la tesis, avisá aunque el precio todavía no se haya movido.
 7. `desk_add_note` (role `vigia`, kind `alert`) por cada alerta relevante. Si no hubo novedades, una sola nota "sin novedades" con equity y caja.
 
 ## Pitfalls

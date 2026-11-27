@@ -13,7 +13,7 @@ source: taught
 Domingo o lunes temprano, antes del plan del Portfolio Manager. También a mitad de semana después de un dato fuerte (CPI, payrolls, FOMC) o de un shock geopolítico.
 
 ## Procedure
-1. Buscá en la web el calendario económico de la semana: CPI/PCE, empleo (NFP, claims), FOMC y discursos de la Fed, PMI, y resultados de empresas grandes relevantes para la cartera.
+1. Buscá en la web y con `desk_news` (query, por ejemplo "Fed rate decision" o "CPI") el calendario económico de la semana: CPI/PCE, empleo (NFP, claims), FOMC y discursos de la Fed, PMI, y resultados de empresas grandes relevantes para la cartera.
 2. Revisá el contexto: tendencia de la tasa a 10 años, dólar (DXY), petróleo (WTI/Brent), VIX y situación geopolítica.
 3. Con `desk_account` mirá las posiciones y marcá cuáles son sensibles a cada evento (tasas → tech de crecimiento; petróleo → energía; dólar → multinacionales).
 4. Elegí un régimen: `risk-on`, `neutral` o `prudente`. Si es `prudente`, proponé reducir tamaños o una cobertura con ETF inverso 1x (SH sobre el S&P 500, PSQ sobre el Nasdaq), con tamaño y condición de salida. Si el broker es IOL y no hay CEDEAR de un inverso 1x, la cobertura es más caja o letras/bonos cortos.
