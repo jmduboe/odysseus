@@ -137,6 +137,43 @@ y quedan en el journal como `simulated`, pero no llegan a Wallbit.
 4. Con IOL, revisá la primera orden real en la app (cantidad, precio y
    validez): el formato de `validez` no está documentado en el swagger.
 
+## 6. Backtesting de las reglas
+
+El backtest prueba la **parte de reglas fijas** (entradas, stops, salidas) con
+las mismas restricciones que el desk en vivo: riesgo y tamaño por posición,
+sin apalancamiento, stop que solo sube, unidades enteras y comisiones. **No**
+prueba la elección de empresas del LLM, porque el modelo ya conoce el pasado.
+
+```bash
+# CEDEARs desde IOL, en USD a CCL, 200 USD + 100 por semana, costos tipo IOL
+python scripts/backtest.py --strategy trend_pullback --symbols NVDA,MSFT,VST,CEG \
+    --start 2021-01-01 --capital 200 --weekly-deposit 100 --fee-pct 0.6 --whole-shares
+
+# CSVs propios (por ejemplo exportados de Yahoo Finance: NVDA.csv, SPY.csv...)
+python scripts/backtest.py --source csv --csv-dir csv --symbols NVDA,MSFT --start 2019-01-01
+
+# Optimizar en 2019-2023 y juzgar en 2024+ (fuera de muestra)
+python scripts/backtest.py --symbols NVDA,MSFT --start 2019-01-01 --split 2024-01-01 \
+    --optimize "fast=10,20,30;slow=50,100,200;atr_stop=1.5,2,3"
+```
+
+- **Estrategias incluidas:** `trend_pullback` (tendencia sobre la media lenta y
+  vuelta arriba de la media rápida, stop y trailing por ATR) y
+  `donchian_breakout` (ruptura de máximos de N días). Para agregar una, se
+  hereda de `Strategy` en `src/trading_desk/backtest.py`.
+- **Sin mirar el futuro:** la señal se calcula al cierre y se ejecuta en la
+  apertura siguiente. Si hay un gap a través del stop, la venta sale al precio
+  de apertura.
+- **Benchmark:** el mismo capital y los mismos depósitos, todo a SPY. Sale el
+  TWR y el valor final en dólares.
+- **Optimización:** se busca en la ventana de entrenamiento y se mide fuera de
+  muestra. Fiate de la columna `out_of_sample`, no de la `in_sample`.
+- **Sesgo de universo:** si los tickers los eligió hoy un LLM (o vos), el
+  resultado sale inflado. Validá las reglas sobre un universo amplio y fijo,
+  por ejemplo todos los CEDEARs líquidos de un sector.
+- El agente también lo puede correr con la herramienta `desk_backtest`.
+- Los datos de IOL quedan cacheados en `data/backtest_cache/`.
+
 ## Notas y limitaciones
 
 - **Stops gestionados por el desk.** Wallbit no tiene endpoints para listar
@@ -156,7 +193,7 @@ y quedan en el journal como `simulated`, pero no llegan a Wallbit.
 
 ## Herramientas MCP
 
-`desk_account`, `desk_asset`, `desk_search_assets`, `desk_history`,
+`desk_account`, `desk_asset`, `desk_search_assets`, `desk_history`, `desk_backtest`,
 `desk_orders`, `desk_cancel_order`, `desk_record_deposit`,
 `desk_place_order`, `desk_raise_stop`, `desk_watch`, `desk_execute_stops`,
 `desk_sync_deposits`, `desk_snapshot`, `desk_performance`, `desk_save_plan`,

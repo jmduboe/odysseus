@@ -71,6 +71,22 @@ TOOLS = [
          inputSchema={"type": "object", "properties": {
              "symbol": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"}},
              "required": ["symbol", "start"]}),
+    Tool(name="desk_backtest",
+         description="Backtest a rule-based strategy (trend_pullback, donchian_breakout) on daily bars with "
+                     "the desk's risk caps, optional weekly deposits, TWR and a buy & hold benchmark with the "
+                     "same deposits. Data: IOL adjusted series converted to USD at CCL (source iol) or CSVs "
+                     "(source csv + csv_dir). Tests the RULES, not LLM stock picks: prefer a broad, fixed "
+                     "symbol list. With optimize (grid) + split it returns in- vs out-of-sample results.",
+         inputSchema={"type": "object", "properties": {
+             "strategy": {"type": "string", "enum": ["trend_pullback", "donchian_breakout"]},
+             "symbols": {"type": "array", "items": {"type": "string"}},
+             "start": {"type": "string"}, "end": {"type": "string"},
+             "source": {"type": "string", "enum": ["iol", "csv"]}, "csv_dir": {"type": "string"},
+             "capital": _NUM, "weekly_deposit": _NUM, "fee_pct": _NUM, "whole_shares": {"type": "boolean"},
+             "params": {"type": "object"},
+             "optimize": {"type": "object", "description": "grid: {param: [values]}"},
+             "split": {"type": "string"}},
+             "required": ["strategy", "symbols", "start"]}),
     Tool(name="desk_orders",
          description="Open (pending) orders at the broker. IOL only.",
          inputSchema={"type": "object", "properties": {}}),
@@ -181,6 +197,8 @@ def _dispatch(name: str, a: dict):
         start = date.fromisoformat(a["start"])
         end = date.fromisoformat(a["end"]) if a.get("end") else date.today()
         return d.broker.history(a["symbol"], start, end)
+    if name == "desk_backtest":
+        return _backtest(d, a)
     if name == "desk_orders":
         return d.broker.open_orders()
     if name == "desk_cancel_order":
@@ -225,6 +243,30 @@ def _dispatch(name: str, a: dict):
     if name == "desk_raw":
         return d.broker.raw(a["endpoint"], a.get("symbol", ""))
     return {"error": f"unknown tool {name}"}
+
+
+def _backtest(d: Desk, a: dict):
+    from datetime import date
+    from src.trading_desk import backtest as bt
+
+    start = date.fromisoformat(a["start"])
+    end = date.fromisoformat(a["end"]) if a.get("end") else date.today()
+    data, bench, currency = bt.load_data(a["symbols"], start, end, source=a.get("source") or "iol",
+                                         csv_dir=a.get("csv_dir"))
+    r = d.rules
+    cfg = bt.Config(capital=float(a.get("capital") or 200), weekly_deposit=float(a.get("weekly_deposit") or 0),
+                    risk_pct=r.max_risk_per_trade_pct, max_position_pct=r.max_position_pct,
+                    fee_pct=float(a.get("fee_pct") or 0),
+                    whole_shares=bool(a.get("whole_shares", d.broker.whole_shares)))
+    cls = bt.STRATEGIES[a["strategy"]]
+    if a.get("optimize"):
+        if not a.get("split"):
+            return {"error": "optimize needs split (out-of-sample start date)"}
+        return bt.optimize(cls, a["optimize"], data, a["split"], cfg, start=a["start"], end=end.isoformat(),
+                           benchmark=bench)
+    res = bt.run(cls(**(a.get("params") or {})), data, cfg, start=a["start"], end=end.isoformat(),
+                 benchmark=bench)
+    return bt.report(res, currency)
 
 
 @server.call_tool()
