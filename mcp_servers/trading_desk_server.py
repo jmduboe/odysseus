@@ -87,6 +87,20 @@ TOOLS = [
              "optimize": {"type": "object", "description": "grid: {param: [values]}"},
              "split": {"type": "string"}},
              "required": ["strategy", "symbols", "start"]}),
+    Tool(name="desk_x_search",
+         description="Research X (Twitter) with Grok's server-side X search (xAI Responses API). Returns "
+                     "Grok's answer, citation URLs and the cost in USD. Billed per post fetched: keep "
+                     "queries narrow (tickers, handles, dates) and max_turns low. Verify facts against "
+                     "primary sources before they reach the plan.",
+         inputSchema={"type": "object", "properties": {
+             "query": {"type": "string"},
+             "handles": {"type": "array", "items": {"type": "string"},
+                         "description": "only these accounts (max 20, no @)"},
+             "exclude_handles": {"type": "array", "items": {"type": "string"}},
+             "from_date": {"type": "string", "description": "YYYY-MM-DD"},
+             "to_date": {"type": "string", "description": "YYYY-MM-DD, exclusive"},
+             "max_turns": {"type": "integer", "description": "search rounds, default 3"}},
+             "required": ["query"]}),
     Tool(name="desk_orders",
          description="Open (pending) orders at the broker. IOL only.",
          inputSchema={"type": "object", "properties": {}}),
@@ -199,6 +213,14 @@ def _dispatch(name: str, a: dict):
         return d.broker.history(a["symbol"], start, end)
     if name == "desk_backtest":
         return _backtest(d, a)
+    if name == "desk_x_search":
+        from src.trading_desk.x_search import x_search
+        res = x_search(a["query"], handles=a.get("handles"), exclude_handles=a.get("exclude_handles"),
+                       from_date=a.get("from_date"), to_date=a.get("to_date"),
+                       max_turns=int(a.get("max_turns") or 3))
+        d.journal.add_note("x_analyst", "x", f"[x_search] {a['query']} -> {len(res['citations'])} fuentes,"
+                                              f" costo USD {res['cost_usd']}")
+        return res
     if name == "desk_orders":
         return d.broker.open_orders()
     if name == "desk_cancel_order":
@@ -274,6 +296,8 @@ async def call_tool(name: str, arguments: dict):
     try:
         result = await asyncio.to_thread(_dispatch, name, arguments or {})
     except BrokerError as e:
+        result = {"error": str(e)}
+    except RuntimeError as e:  # XSearchError and friends
         result = {"error": str(e)}
     except (KeyError, ValueError, TypeError) as e:
         result = {"error": f"bad arguments: {e}"}

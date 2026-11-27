@@ -104,13 +104,32 @@ python scripts/trading_desk_install_skills.py --owner <tu-usuario-de-odysseus>
 | Vigía | `desk-vigia` | Dos controles por día: stops, objetivos, zonas de compra y noticias. Ejecuta los stops tocados. |
 | Cronista | `desk-cronista` | Libro contable, TWR contra el S&P 500, aciertos, errores y resumen semanal. |
 
-Elegí Grok como modelo en **Settings** (por ejemplo vía OpenRouter, o un
-endpoint compatible con OpenAI que apunte a xAI). Cualquier modelo con
-soporte de tools también sirve.
+### Grok para el Analista X
 
-## 4. Programar las tareas (Notes & Tasks → tarea programada)
+Grok como modelo de chat **no** lee X solo. La búsqueda en X es una
+herramienta del lado de xAI (`x_search`, Responses API). El desk la expone
+como `desk_x_search`.
 
-Los horarios están en hora de Nueva York (ET). Ajustalos a tu zona.
+1. En **Settings → Models** agregá un endpoint de xAI: base URL
+   `https://api.x.ai/v1` y tu API key de xAI (console.x.ai).
+2. Creá los seis roles y sus tareas:
+
+```bash
+python scripts/trading_desk_setup_crew.py --owner <tu-usuario> [--paused]
+```
+
+Crea seis *crew members* (uno por rol) con zona horaria de Nueva York y siete
+tareas programadas (el Vigía tiene dos). El **Analista X corre en
+`grok-4.7`** sobre el endpoint de xAI; el resto usa el modelo por defecto
+(`--default-model` para cambiarlo). Si lo volvés a correr, actualiza todo.
+
+Costo: tokens + USD 5 cada 1.000 posts leídos (ver precios de xAI). La
+herramienta limita las rondas de búsqueda (`max_turns`) y devuelve el costo
+de cada llamada, que también queda anotado en el journal.
+
+## 4. Tareas programadas
+
+`trading_desk_setup_crew.py` crea estas tareas (horario de Nueva York). Se pueden editar en Notes & Tasks.
 
 | Cuándo (ET) | Cron | Prompt |
 |---|---|---|
@@ -198,4 +217,4 @@ python scripts/backtest.py --symbols NVDA,MSFT --start 2019-01-01 --split 2024-0
 `desk_place_order`, `desk_raise_stop`, `desk_watch`, `desk_execute_stops`,
 `desk_sync_deposits`, `desk_snapshot`, `desk_performance`, `desk_save_plan`,
 `desk_get_plan`, `desk_add_note`, `desk_notes`, `desk_trades`,
-`desk_weekly_report`, `desk_raw`.
+`desk_weekly_report`, `desk_x_search`, `desk_raw`.

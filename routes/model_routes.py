@@ -263,7 +263,7 @@ _PROVIDER_CURATED = {
         "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash",
     ],
     "xai": [
-        "grok-4.3", "grok-4", "grok-4-fast", "grok-3", "grok-3-fast",
+        "grok-4.7", "grok-4.3", "grok-4", "grok-4-fast", "grok-3", "grok-3-fast",
     ],
 }
 
