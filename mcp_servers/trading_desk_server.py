@@ -1,13 +1,17 @@
 """
-wallbit_server.py
+trading_desk_server.py
 
-MCP server for the trading desk ("Grok Bot"): read a Wallbit account, place
-orders that must pass hard risk rules, track stops / targets, journal
-deposits and trades, and compute TWR vs the S&P 500.
+MCP server for the trading desk ("Grok Bot"): read a broker account
+(Wallbit or InvertirOnline), place orders that must pass hard risk rules,
+track stops / targets, journal deposits and trades, and compute TWR (USD)
+vs the S&P 500.
+
+Broker: TRADING_DESK_BROKER=wallbit|iol or {"broker": "iol"} in
+data/trading_desk_rules.json (default wallbit).
 
 Safety:
-  * Dry-run by default. Real orders need WALLBIT_LIVE=1 or {"live": true}
-    in data/trading_desk_rules.json.
+  * Dry-run by default. Real orders need TRADING_DESK_LIVE=1 or
+    {"live": true} in data/trading_desk_rules.json.
   * No transfer / withdrawal tool exists.
   * Spot only, no leverage, mandatory stop on every buy, stops never lowered,
     capped risk and position size -- see src/trading_desk/guardrails.py.
@@ -24,10 +28,10 @@ from mcp.types import TextContent, Tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.trading_desk.brokers import BrokerError  # noqa: E402
 from src.trading_desk.desk import Desk, intent_from_args  # noqa: E402
-from src.trading_desk.wallbit_client import WallbitError  # noqa: E402
 
-server = Server("wallbit")
+server = Server("trading_desk")
 _desk = None
 
 
@@ -45,30 +49,42 @@ _NUM = {"type": "number"}
 
 TOOLS = [
     Tool(name="desk_account",
-         description="Wallbit account snapshot: mode (live/dry_run), cash, equity, positions with price, "
+         description="Account snapshot: broker, account currency (USD Wallbit / ARS IOL), mode "
+                     "(live/dry_run), cash, equity (and equity_usd at CCL for IOL), positions with price, "
                      "weight, stop, targets and risk to stop, plus the active risk rules.",
          inputSchema={"type": "object", "properties": {}}),
     Tool(name="desk_asset",
-         description="Current price and details of one stock/ETF on Wallbit.",
+         description="Current price (account currency), bid/ask when available, and name of one "
+                     "stock / ETF / CEDEAR.",
          inputSchema={"type": "object", "properties": {"symbol": {"type": "string"}}, "required": ["symbol"]}),
     Tool(name="desk_search_assets",
-         description="Search Wallbit's tradable assets by text and/or category (MOST_POPULAR, ETF, DIVIDENDS, "
-                     "TECHNOLOGY, HEALTH, CONSUMER_GOODS, ENERGY_AND_WATER, FINANCE, REAL_ESTATE, "
-                     "TREASURY_BILLS, VIDEOGAMES, ARGENTINA_ADR).",
+         description="Search tradable assets. Wallbit categories: MOST_POPULAR, ETF, DIVIDENDS, TECHNOLOGY, "
+                     "HEALTH, CONSUMER_GOODS, ENERGY_AND_WATER, FINANCE, REAL_ESTATE, TREASURY_BILLS, "
+                     "VIDEOGAMES, ARGENTINA_ADR. IOL categories (panels): cedears (default), acciones, "
+                     "aDRs, titulosPublicos, obligacionesNegociables, letras.",
          inputSchema={"type": "object", "properties": {
              "search": {"type": "string"}, "category": {"type": "string"},
              "page": {"type": "integer"}, "limit": {"type": "integer"}}}),
-    Tool(name="desk_transactions",
-         description="Wallbit transactions (raw). Optional type (TRADE, DEPOSIT, WITHDRAWAL), status, "
-                     "from_date/to_date YYYY-MM-DD.",
+    Tool(name="desk_history",
+         description="Daily OHLCV bars (oldest first) for a symbol between start and end (YYYY-MM-DD). "
+                     "IOL only (adjusted series).",
          inputSchema={"type": "object", "properties": {
-             "type": {"type": "string"}, "status": {"type": "string"},
-             "from_date": {"type": "string"}, "to_date": {"type": "string"}, "page": {"type": "integer"}}}),
+             "symbol": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"}},
+             "required": ["symbol", "start"]}),
+    Tool(name="desk_orders",
+         description="Open (pending) orders at the broker. IOL only.",
+         inputSchema={"type": "object", "properties": {}}),
+    Tool(name="desk_cancel_order",
+         description="Cancel one of the desk's own pending orders by number. IOL only.",
+         inputSchema={"type": "object", "properties": {"order_id": {"type": "integer"}},
+                      "required": ["order_id"]}),
     Tool(name="desk_place_order",
          description="Send an order through the risk guardrails (spot only, no leverage, BUY needs stop_loss "
                      "below entry, risk and size caps, stops never lowered). Give exactly one of amount (USD) "
-                     "or shares. BUY order_type: MARKET or LIMIT. SELL may also be STOP / STOP_LIMIT. "
-                     "Rejected orders are journaled with the reasons. In dry_run mode nothing reaches Wallbit.",
+                     "or shares, in the account currency (IOL rounds amount down to whole CEDEARs). BUY "
+                     "order_type: MARKET or LIMIT. On Wallbit a SELL may also be STOP / STOP_LIMIT; IOL "
+                     "has no stop orders. Rejected orders are journaled with the reasons. In dry_run "
+                     "mode nothing reaches the broker.",
          inputSchema={"type": "object", "properties": {
              "symbol": {"type": "string"},
              "direction": {"type": "string", "enum": ["BUY", "SELL"]},
@@ -92,9 +108,14 @@ TOOLS = [
          description="Market-sell every position at or below its stop (simulated in dry_run).",
          inputSchema={"type": "object", "properties": {}}),
     Tool(name="desk_sync_deposits",
-         description="Journal new Wallbit deposits and take a pre-deposit valuation snapshot for TWR. "
-                     "The first call sets the starting capital.",
+         description="Journal new deposits (Wallbit reports them; IOL does not) and take a pre-deposit "
+                     "valuation snapshot for TWR. The first call sets the starting capital.",
          inputSchema={"type": "object", "properties": {}}),
+    Tool(name="desk_record_deposit",
+         description="Record a deposit by hand (USD value) once the money is in the account. Needed for "
+                     "IOL, which doesn't report deposits. Converts ARS deposits to USD at CCL first.",
+         inputSchema={"type": "object", "properties": {
+             "amount_usd": _NUM, "note": {"type": "string"}}, "required": ["amount_usd"]}),
     Tool(name="desk_snapshot",
          description="Valuation snapshot (equity + SPY benchmark) for TWR tracking.",
          inputSchema={"type": "object", "properties": {"note": {"type": "string"}}}),
@@ -127,11 +148,11 @@ TOOLS = [
          description="Markdown weekly summary: TWR vs S&P 500, positions, trades, deposits, lessons.",
          inputSchema={"type": "object", "properties": {"days": {"type": "integer"}}}),
     Tool(name="desk_raw",
-         description="Debug: raw Wallbit payload for checking | stocks | asset (needs symbol). Use it to "
-                     "confirm the parsed cash/positions match the real account.",
+         description="Debug: raw broker payload, to confirm parsed cash/positions match the real account. "
+                     "Wallbit: checking | stocks | asset | transactions. IOL: estadocuenta | portafolio | "
+                     "cotizacion | operaciones.",
          inputSchema={"type": "object", "properties": {
-             "endpoint": {"type": "string", "enum": ["checking", "stocks", "asset"]},
-             "symbol": {"type": "string"}}, "required": ["endpoint"]}),
+             "endpoint": {"type": "string"}, "symbol": {"type": "string"}}, "required": ["endpoint"]}),
 ]
 
 
@@ -152,15 +173,20 @@ def _dispatch(name: str, a: dict):
     if name == "desk_account":
         return d.account()
     if name == "desk_asset":
-        info = d.asset_info(a["symbol"])
-        return info
+        return d.asset_info(a["symbol"])
     if name == "desk_search_assets":
-        return d.client.search_assets(a.get("search", ""), a.get("category", ""),
-                                      int(a.get("page") or 1), int(a.get("limit") or 10))
-    if name == "desk_transactions":
-        return d.client.transactions(page=int(a.get("page") or 1), type=a.get("type", ""),
-                                     status=a.get("status", ""), from_date=a.get("from_date", ""),
-                                     to_date=a.get("to_date", ""))
+        return d.broker.search(a.get("search", ""), a.get("category", ""), int(a.get("limit") or 20))
+    if name == "desk_history":
+        from datetime import date
+        start = date.fromisoformat(a["start"])
+        end = date.fromisoformat(a["end"]) if a.get("end") else date.today()
+        return d.broker.history(a["symbol"], start, end)
+    if name == "desk_orders":
+        return d.broker.open_orders()
+    if name == "desk_cancel_order":
+        return d.broker.cancel(int(a["order_id"]))
+    if name == "desk_record_deposit":
+        return d.record_deposit(float(a["amount_usd"]), a.get("note", ""))
     if name == "desk_place_order":
         targets = [float(t) for t in (a.get("targets") or [])]
         return d.place_order(intent_from_args(a), targets=targets or None)
@@ -197,12 +223,7 @@ def _dispatch(name: str, a: dict):
     if name == "desk_weekly_report":
         return d.weekly_report(int(a.get("days") or 7))
     if name == "desk_raw":
-        ep = a["endpoint"]
-        if ep == "checking":
-            return d.client.checking_balance()
-        if ep == "stocks":
-            return d.client.stocks_balance()
-        return d.client.asset(a.get("symbol") or "SPY")
+        return d.broker.raw(a["endpoint"], a.get("symbol", ""))
     return {"error": f"unknown tool {name}"}
 
 
@@ -210,7 +231,7 @@ def _dispatch(name: str, a: dict):
 async def call_tool(name: str, arguments: dict):
     try:
         result = await asyncio.to_thread(_dispatch, name, arguments or {})
-    except WallbitError as e:
+    except BrokerError as e:
         result = {"error": str(e)}
     except (KeyError, ValueError, TypeError) as e:
         result = {"error": f"bad arguments: {e}"}

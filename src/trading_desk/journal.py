@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS trades (
     limit_price REAL,
     stop_price REAL,
     stop_loss REAL,
+    currency TEXT DEFAULT 'USD',   -- account currency of amount/price
     mode TEXT NOT NULL,            -- live | dry_run
     status TEXT NOT NULL,          -- submitted | simulated | rejected | error
     reason TEXT DEFAULT '',
@@ -84,13 +85,14 @@ class StopLoweringError(ValueError):
     pass
 
 
-def default_db_path() -> Path:
+def default_db_path(broker: str = "wallbit") -> Path:
+    """One ledger per broker: trading_desk.db (Wallbit), trading_desk_iol.db..."""
     try:
         from src.constants import DATA_DIR
         base = Path(DATA_DIR)
     except Exception:
         base = Path(os.environ.get("ODYSSEUS_DATA_DIR", "data"))
-    return base / "trading_desk.db"
+    return base / ("trading_desk.db" if broker == "wallbit" else f"trading_desk_{broker}.db")
 
 
 def iso_week(ts: Optional[float] = None) -> str:
@@ -114,11 +116,14 @@ def compute_twr(snapshots: Iterable[dict]) -> Optional[float]:
 
 
 class Journal:
-    def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else default_db_path()
+    def __init__(self, path: Optional[Path] = None, broker: str = "wallbit"):
+        self.path = Path(path) if path else default_db_path(broker)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(SCHEMA)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(trades)")}
+            if "currency" not in cols:
+                c.execute("ALTER TABLE trades ADD COLUMN currency TEXT DEFAULT 'USD'")
 
     @contextmanager
     def _conn(self):
@@ -153,8 +158,9 @@ class Journal:
     # ── trades ──────────────────────────────────────────────────────────
     def record_trade(self, **kw) -> int:
         cols = ["ts", "symbol", "direction", "order_type", "amount", "shares", "price",
-                "limit_price", "stop_price", "stop_loss", "mode", "status", "reason", "response"]
+                "limit_price", "stop_price", "stop_loss", "currency", "mode", "status", "reason", "response"]
         kw.setdefault("ts", time.time())
+        kw.setdefault("currency", "USD")
         if not isinstance(kw.get("response", ""), str):
             kw["response"] = json.dumps(kw["response"])[:4000]
         vals = [kw.get(k) for k in cols]

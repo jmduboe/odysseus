@@ -1,9 +1,13 @@
-"""Desk glue: account view, guarded order placement, stop watch, deposit sync
-and the weekly report. Used by mcp_servers/wallbit_server.py.
+"""Desk glue: account view, guarded order placement, stop watch, deposits
+and the weekly report, on top of a pluggable broker (Wallbit or IOL).
 
-Dry-run is the default. Orders only reach Wallbit when live mode is on:
-    WALLBIT_LIVE=1                      (environment), or
-    {"live": true}                      in data/trading_desk_rules.json
+Amounts in orders, positions and guardrails are in the broker's account
+currency (USD for Wallbit, ARS for IOL). Snapshots, deposits and TWR are
+always kept in USD (IOL converts at CCL).
+
+Dry-run is the default. Orders only reach the broker when live mode is on:
+    WALLBIT_LIVE=1 / TRADING_DESK_LIVE=1     (environment), or
+    {"live": true}                          in data/trading_desk_rules.json
 In dry-run, orders pass the same guardrails and are journaled as
 "simulated", so the desk can be rehearsed against the real account first.
 """
@@ -11,23 +15,22 @@ In dry-run, orders pass the same guardrails and are journaled as
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
-from dataclasses import asdict
 from typing import Dict, List, Optional
 
+from .brokers import Broker, BrokerError, make_broker
 from .guardrails import AccountView, OrderIntent, Rules, check_order, rules_path
 from .journal import Journal, StopLoweringError, iso_week
-from .wallbit_client import (WallbitClient, WallbitError, parse_cash, parse_positions,
-                             parse_price, parse_transactions)
 
-BENCHMARK_SYMBOL = "SPY"
 NEAR_STOP_PCT = 3.0
 
 
 def live_enabled() -> bool:
-    if os.environ.get("WALLBIT_LIVE", "").strip().lower() in ("1", "true", "yes"):
-        return True
+    for var in ("TRADING_DESK_LIVE", "WALLBIT_LIVE"):
+        if os.environ.get(var, "").strip().lower() in ("1", "true", "yes"):
+            return True
     p = rules_path()
     if p.exists():
         try:
@@ -38,13 +41,13 @@ def live_enabled() -> bool:
 
 
 class Desk:
-    def __init__(self, client: Optional[WallbitClient] = None, journal: Optional[Journal] = None,
+    def __init__(self, broker: Optional[Broker] = None, journal: Optional[Journal] = None,
                  rules: Optional[Rules] = None, live: Optional[bool] = None):
-        self.client = client or WallbitClient()
-        self.journal = journal or Journal()
+        self.broker = broker or make_broker()
+        self.journal = journal or Journal(broker=self.broker.name)
         self.rules = rules or Rules.load(rules_path())
         self.live = live_enabled() if live is None else bool(live)
-        self._price_cache: Dict[str, tuple] = {}
+        self._quote_cache: Dict[str, tuple] = {}
 
     @property
     def mode(self) -> str:
@@ -53,18 +56,11 @@ class Desk:
     # ── market data ─────────────────────────────────────────────────────
     def asset_info(self, symbol: str) -> dict:
         sym = symbol.upper()
-        hit = self._price_cache.get(sym)
+        hit = self._quote_cache.get(sym)
         if hit and time.time() - hit[0] < 30:
             return hit[1]
-        raw = self.client.asset(sym)
-        d = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
-        info = {
-            "symbol": sym,
-            "price": parse_price(raw),
-            "name": (d.get("name") or d.get("description") or "") if isinstance(d, dict) else "",
-            "raw": raw,
-        }
-        self._price_cache[sym] = (time.time(), info)
+        info = self.broker.quote(sym)
+        self._quote_cache[sym] = (time.time(), info)
         return info
 
     def price(self, symbol: str) -> Optional[float]:
@@ -72,13 +68,8 @@ class Desk:
 
     # ── account ─────────────────────────────────────────────────────────
     def account(self) -> dict:
-        stocks = self.client.stocks_balance()
-        try:
-            checking = self.client.checking_balance()
-        except WallbitError:
-            checking = None
-        positions = parse_positions(stocks)
-        cash = parse_cash(stocks, checking)
+        positions = self.broker.positions()
+        cash = self.broker.cash()
         rows, invested = [], 0.0
         for sym, shares in sorted(positions.items()):
             px = self.price(sym)
@@ -96,8 +87,18 @@ class Desk:
             r["weight_pct"] = round(100 * r["value"] / equity, 2) if equity else 0.0
             if r["stop"] and r["price"]:
                 r["risk_to_stop"] = round(max(r["price"] - r["stop"], 0) * r["shares"], 2)
-        return {"mode": self.mode, "cash": round(cash, 2), "invested": round(invested, 2),
-                "equity": round(equity, 2), "positions": rows, "rules": self.rules.to_dict()}
+        out = {"broker": self.broker.name, "currency": self.broker.currency, "mode": self.mode,
+               "cash": round(cash, 2), "invested": round(invested, 2), "equity": round(equity, 2),
+               "positions": rows, "rules": self.rules.to_dict()}
+        if self.broker.currency != "USD":
+            rate = self.broker.usd_rate()
+            out["usd_rate"] = round(rate, 4)
+            out["equity_usd"] = round(equity / rate, 2)
+        return out
+
+    def equity_usd(self) -> float:
+        a = self.account()
+        return a.get("equity_usd", a["equity"])
 
     # ── orders ──────────────────────────────────────────────────────────
     def place_order(self, intent: OrderIntent, targets: Optional[List[float]] = None) -> dict:
@@ -112,10 +113,35 @@ class Desk:
         acct = self.account()
         positions = {p["symbol"]: p["shares"] for p in acct["positions"]}
         info = self.asset_info(intent.symbol)
+        # Price the order would fill at: the ask for a market buy when known.
+        exec_price = info["price"]
+        if intent.order_type == "MARKET" and intent.direction == "BUY" and info.get("ask"):
+            exec_price = info["ask"]
+        elif intent.order_type == "MARKET" and intent.direction == "SELL" and info.get("bid"):
+            exec_price = info["bid"]
+
+        pre: List[str] = []
+        if intent.order_type not in self.broker.order_types:
+            pre.append(f"{self.broker.name} does not support {intent.order_type} orders"
+                       f" (use {sorted(self.broker.order_types)})")
+        if self.broker.whole_shares and not pre:
+            ref = intent.limit_price if intent.order_type == "LIMIT" else exec_price
+            if intent.amount is not None and intent.shares is None and ref:
+                intent.shares = float(math.floor(intent.amount / ref))
+                intent.amount = None
+                if intent.shares < 1:
+                    pre.append(f"amount buys less than 1 unit of {intent.symbol} at {ref}")
+            elif intent.shares is not None and intent.shares != math.floor(intent.shares):
+                pre.append(f"{self.broker.name} needs whole shares")
+
+        rules = self.rules
+        if self.broker.currency != "USD" and rules.min_cash_reserve_usd:
+            rules = Rules(**{**rules.to_dict(),
+                             "min_cash_reserve_usd": rules.min_cash_reserve_usd * acct.get("usd_rate", 1.0)})
         view = AccountView(equity=acct["equity"], cash=acct["cash"], positions=positions,
-                           price=info["price"], orders_today=self.journal.orders_today(),
-                           asset_name=info["name"])
-        violations = check_order(intent, view, self.rules)
+                           price=exec_price, orders_today=self.journal.orders_today(),
+                           asset_name=info.get("name", ""))
+        violations = pre or check_order(intent, view, rules)
         if intent.direction == "BUY" and intent.stop_loss is not None:
             cur = self.journal.get_stop(intent.symbol)
             if cur and intent.stop_loss < cur["stop"]:
@@ -123,9 +149,10 @@ class Desk:
                                   f" {cur['stop']}; stops are never lowered")
 
         base = dict(symbol=intent.symbol, direction=intent.direction, order_type=intent.order_type,
-                    amount=intent.amount, shares=intent.shares, price=info["price"],
+                    amount=intent.amount, shares=intent.shares, price=exec_price,
                     limit_price=intent.limit_price, stop_price=intent.stop_price,
-                    stop_loss=intent.stop_loss, mode=self.mode, reason=intent.reason)
+                    stop_loss=intent.stop_loss, currency=self.broker.currency, mode=self.mode,
+                    reason=intent.reason)
         if violations:
             tid = self.journal.record_trade(status="rejected", response={"violations": violations}, **base)
             return {"ok": False, "trade_id": tid, "violations": violations}
@@ -134,19 +161,17 @@ class Desk:
         status = "simulated"
         if self.live:
             try:
-                response = self.client.submit_trade(
-                    symbol=intent.symbol, direction=intent.direction, order_type=intent.order_type,
-                    amount=intent.amount, shares=intent.shares, limit_price=intent.limit_price,
-                    stop_price=intent.stop_price, time_in_force=intent.time_in_force)
+                response = self.broker.submit(intent, exec_price)
                 status = "submitted"
-            except WallbitError as e:
+            except BrokerError as e:
                 tid = self.journal.record_trade(status="error", response={"error": str(e)}, **base)
                 return {"ok": False, "trade_id": tid, "error": str(e)}
 
         tid = self.journal.record_trade(status=status, response=response, **base)
-        out = {"ok": True, "trade_id": tid, "mode": self.mode, "status": status, "response": response}
+        out = {"ok": True, "trade_id": tid, "mode": self.mode, "status": status,
+               "shares": intent.shares, "amount": intent.amount, "response": response}
         if intent.direction == "BUY":
-            entry = intent.limit_price if intent.order_type == "LIMIT" else info["price"]
+            entry = intent.limit_price if intent.order_type == "LIMIT" else exec_price
             out["stop"] = self.journal.set_stop(intent.symbol, intent.stop_loss, targets=targets, entry=entry)
         elif self.live:
             held = positions.get(intent.symbol, 0.0)
@@ -157,11 +182,8 @@ class Desk:
 
     def raise_stop(self, symbol: str, new_stop: float, targets: Optional[List[float]] = None) -> dict:
         sym = symbol.upper()
-        cur = self.journal.get_stop(sym)
-        if cur is None:
-            positions = parse_positions(self.client.stocks_balance())
-            if sym not in positions:
-                return {"ok": False, "error": f"no {sym} position or stop on record"}
+        if self.journal.get_stop(sym) is None and sym not in self.broker.positions():
+            return {"ok": False, "error": f"no {sym} position or stop on record"}
         px = self.price(sym)
         if px and new_stop >= px:
             return {"ok": False, "error": f"stop {new_stop} is at/above the current price {px}; sell instead"}
@@ -200,13 +222,13 @@ class Desk:
                 continue
             try:
                 px = self.price(sym)
-            except WallbitError:
+            except BrokerError:
                 continue
             lo, hi = sorted(float(z) for z in zone)
             if px is not None and lo <= px <= hi:
                 alerts.append({"symbol": sym, "kind": "in_buy_zone", "price": px, "buy_zone": [lo, hi]})
-        return {"mode": self.mode, "equity": acct["equity"], "cash": acct["cash"],
-                "alerts": alerts, "positions": acct["positions"]}
+        return {"broker": self.broker.name, "mode": self.mode, "equity": acct["equity"],
+                "cash": acct["cash"], "alerts": alerts, "positions": acct["positions"]}
 
     def execute_stops(self) -> dict:
         """Sell every position whose price is at/below its stop."""
@@ -214,8 +236,7 @@ class Desk:
         for a in self.watch()["alerts"]:
             if a["kind"] != "stop_hit":
                 continue
-            positions = parse_positions(self.client.stocks_balance())
-            shares = positions.get(a["symbol"], 0.0)
+            shares = self.broker.positions().get(a["symbol"], 0.0)
             if shares <= 0:
                 continue
             r = self.place_order(OrderIntent(symbol=a["symbol"], direction="SELL", order_type="MARKET",
@@ -223,45 +244,65 @@ class Desk:
             results.append({"symbol": a["symbol"], **r})
         return {"mode": self.mode, "executed": results}
 
-    # ── deposits & snapshots (Cronista) ────────────────────────────────
+    # ── deposits & snapshots (Cronista), always in USD ─────────────────
     def _benchmark(self) -> Optional[float]:
         try:
-            return self.price(BENCHMARK_SYMBOL)
-        except WallbitError:
+            return self.broker.benchmark_usd()
+        except BrokerError:
             return None
 
-    def sync_deposits(self) -> dict:
-        txs = parse_transactions(self.client.transactions(type="DEPOSIT", limit=50))
-        deposits = [t for t in txs if (t["type"] in ("DEPOSIT", "") and t["status"] in ("COMPLETED", "")
-                                       and t["currency"] in ("USD", "USDC", "USDT") and t["amount"] > 0)]
-        known = self.journal.known_deposit_ids()
-        new = [t for t in deposits if t["id"] not in known]
-        equity = self.account()["equity"]
+    def _start_if_needed(self, equity_usd: float, existing_ids=()) -> Optional[dict]:
+        if self.journal.snapshots():
+            return None
+        for ext_id, amount in existing_ids:
+            self.journal.record_deposit(amount, external_id=ext_id, note="pre-start")
         bench = self._benchmark()
+        self.journal.add_snapshot(0.0, equity_usd, benchmark=bench, note="start")
+        return {"started": True, "starting_capital_usd": equity_usd, "benchmark": bench}
 
-        if not self.journal.snapshots():
-            # First run: everything already in the account is starting capital.
-            for t in deposits:
-                self.journal.record_deposit(t["amount"], external_id=t["id"], note="pre-start")
-            self.journal.add_snapshot(0.0, equity, benchmark=bench, note="start")
-            return {"started": True, "starting_capital": equity, "benchmark": bench}
-
+    def sync_deposits(self) -> dict:
+        deposits = self.broker.deposits()
+        equity = self.equity_usd()
+        if deposits is None:
+            started = self._start_if_needed(equity)
+            return started or {"supported": False, "equity_usd": equity,
+                               "msg": f"{self.broker.name} does not report deposits; "
+                                      f"use desk_record_deposit after each one lands"}
+        started = self._start_if_needed(equity, [(d["id"], d["amount_usd"]) for d in deposits])
+        if started:
+            return started
+        known = self.journal.known_deposit_ids()
+        new = [d for d in deposits if d["id"] not in known]
         if not new:
-            return {"new_deposits": [], "equity": equity}
-        total = sum(t["amount"] for t in new)
-        for t in new:
-            self.journal.record_deposit(t["amount"], external_id=t["id"], note=t["date"])
+            return {"new_deposits": [], "equity_usd": equity}
+        total = sum(d["amount_usd"] for d in new)
+        for d in new:
+            self.journal.record_deposit(d["amount_usd"], external_id=d["id"], note=d.get("date") or "")
         # Value just before the flow = current equity minus the fresh cash.
-        self.journal.add_snapshot(max(equity - total, 0.0), total, benchmark=bench,
+        self.journal.add_snapshot(max(equity - total, 0.0), total, benchmark=self._benchmark(),
                                   note=f"deposit {total:.2f}")
-        return {"new_deposits": new, "total": total, "equity": equity}
+        return {"new_deposits": new, "total_usd": total, "equity_usd": equity}
+
+    def record_deposit(self, amount_usd: float, note: str = "") -> dict:
+        """Manual deposit entry, for brokers that can't report deposits. Call it
+        once the money is already in the account."""
+        amount_usd = float(amount_usd)
+        if amount_usd <= 0:
+            return {"ok": False, "error": "amount must be positive"}
+        equity = self.equity_usd()
+        if not self.journal.snapshots():
+            return {"ok": True, **self._start_if_needed(equity)}
+        self.journal.record_deposit(amount_usd, note=note or "manual")
+        self.journal.add_snapshot(max(equity - amount_usd, 0.0), amount_usd, benchmark=self._benchmark(),
+                                  note=f"deposit {amount_usd:.2f}")
+        return {"ok": True, "amount_usd": amount_usd, "equity_usd": equity}
 
     def snapshot(self, note: str = "") -> dict:
         if not self.journal.snapshots():
             return self.sync_deposits()
-        equity = self.account()["equity"]
+        equity = self.equity_usd()
         sid = self.journal.add_snapshot(equity, 0.0, benchmark=self._benchmark(), note=note or "valuation")
-        return {"snapshot_id": sid, "equity": equity, **self.performance()}
+        return {"snapshot_id": sid, "equity_usd": equity, **self.performance()}
 
     def performance(self) -> dict:
         perf = self.journal.performance()
@@ -270,21 +311,26 @@ class Desk:
             perf["starting_capital"] = snaps[0]["flow"]
         perf["total_deposited"] = (perf.get("starting_capital") or 0.0) + sum(
             d["amount"] for d in self.journal.deposits() if d["note"] != "pre-start")
+        perf["currency"] = "USD"
         return perf
 
     def weekly_report(self, days: int = 7) -> str:
         since = time.time() - days * 86400
         perf = self.performance()
         acct = self.account()
+        cur = acct["currency"]
 
         def pct(x):
             return "n/a" if x is None else f"{x * 100:+.2f}%"
 
+        eq_line = f"- Equity: {acct['equity']:,.2f} {cur} (cash {acct['cash']:,.2f} {cur})"
+        if "equity_usd" in acct:
+            eq_line += f" ≈ USD {acct['equity_usd']:,.2f} at CCL {acct['usd_rate']:,.2f}"
         lines = [f"# Grok Bot desk — weekly report {iso_week()}",
-                 f"_mode: {self.mode}_", "",
-                 "## Performance",
-                 f"- Equity: ${acct['equity']:,.2f} (cash ${acct['cash']:,.2f})",
-                 f"- Total deposited: ${perf['total_deposited']:,.2f}",
+                 f"_broker: {self.broker.name} · mode: {self.mode}_", "",
+                 "## Performance (USD)",
+                 eq_line,
+                 f"- Total deposited: USD {perf['total_deposited']:,.2f}",
                  f"- TWR since start: {pct(perf['twr'])}",
                  f"- S&P 500 (SPY) since start: {pct(perf['benchmark_return'])}",
                  f"- vs S&P 500: {pct(perf.get('alpha_vs_benchmark'))}", "",
@@ -292,18 +338,18 @@ class Desk:
         if not acct["positions"]:
             lines.append("- (none)")
         for p in acct["positions"]:
-            lines.append(f"- {p['symbol']}: {p['shares']:.4g} sh @ {p['price']} = ${p['value']:,.2f}"
+            lines.append(f"- {p['symbol']}: {p['shares']:.4g} sh @ {p['price']} = {p['value']:,.2f} {cur}"
                          f" ({p['weight_pct']}%) · stop {p['stop']} · targets {p['targets']}")
         lines += ["", "## Trades this week"]
         week_trades = [t for t in self.journal.trades(since) if t["status"] != "rejected"]
         if not week_trades:
             lines.append("- (none)")
         for t in week_trades:
-            size = f"${t['amount']:.2f}" if t["amount"] else f"{t['shares']} sh"
+            size = f"{t['amount']:.2f} {t['currency']}" if t["amount"] else f"{t['shares']} sh"
             lines.append(f"- {time.strftime('%Y-%m-%d', time.gmtime(t['ts']))} {t['direction']} {t['symbol']}"
                          f" {size} {t['order_type']} @~{t['price']} [{t['status']}] — {t['reason']}")
         deps = [d for d in self.journal.deposits() if d["ts"] >= since and d["note"] != "pre-start"]
-        lines += ["", "## Deposits this week"] + ([f"- ${d['amount']:,.2f}" for d in deps] or ["- (none)"])
+        lines += ["", "## Deposits this week"] + ([f"- USD {d['amount']:,.2f}" for d in deps] or ["- (none)"])
         for kind, title in (("went_well", "What went well"), ("went_wrong", "What went wrong"),
                             ("lesson", "Lessons")):
             notes = self.journal.notes(since, kind)
@@ -320,4 +366,4 @@ def intent_from_args(args: dict) -> OrderIntent:
     return OrderIntent(**clean)
 
 
-__all__ = ["Desk", "OrderIntent", "intent_from_args", "live_enabled", "asdict"]
+__all__ = ["Desk", "OrderIntent", "intent_from_args", "live_enabled"]

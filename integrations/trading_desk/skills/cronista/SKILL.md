@@ -13,7 +13,7 @@ source: taught
 Viernes después del cierre (~17:00 ET) para el resumen semanal, y cada vez que entra un depósito.
 
 ## Procedure
-1. `desk_sync_deposits`: registra los depósitos nuevos y toma la foto de valuación previa al depósito (eso es lo que hace que el TWR no cuente la plata depositada). La primera corrida fija el capital inicial.
+1. `desk_sync_deposits`: registra los depósitos nuevos y toma la foto de valuación previa al depósito (eso es lo que hace que el TWR no cuente la plata depositada). La primera corrida fija el capital inicial. Con IOL los depósitos se cargan a mano con `desk_record_deposit` (monto en USD), una vez que la plata ya está en la cuenta. Todo el TWR se mide en USD (IOL convierte a CCL).
 2. `desk_snapshot` con nota `cierre semanal`: valuación y precio del SPY como referencia del S&P 500.
 3. `desk_trades` (7 días): revisá cada operación con su motivo. Las órdenes `rejected` también sirven para aprender.
 4. Escribí notas con `desk_add_note` (role `cronista`): kind `went_well` (qué salió bien), `went_wrong` (qué salió mal) y `lesson` (qué cambiamos). Sé concreto: ticker, decisión, resultado y causa.

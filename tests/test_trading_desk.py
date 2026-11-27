@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from src.trading_desk.brokers import IOLBroker, WallbitBroker
 from src.trading_desk.desk import Desk
 from src.trading_desk.guardrails import AccountView, OrderIntent, Rules, check_order
 from src.trading_desk.journal import Journal, StopLoweringError, compute_twr
@@ -164,7 +165,7 @@ def fake():
 
 def make_desk(fake, tmp_path, live):
     client = WallbitClient(api_key="k", transport=httpx.MockTransport(fake.handler))
-    return Desk(client=client, journal=Journal(tmp_path / "d.db"), rules=Rules(), live=live)
+    return Desk(broker=WallbitBroker(client), journal=Journal(tmp_path / "d.db"), rules=Rules(), live=live)
 
 
 def test_dry_run_never_posts(fake, tmp_path):
@@ -177,7 +178,7 @@ def test_dry_run_never_posts(fake, tmp_path):
 
 def test_live_flow_buy_stop_hit_sell(fake, tmp_path):
     d = make_desk(fake, tmp_path, live=True)
-    assert d.sync_deposits()["starting_capital"] == 200.0
+    assert d.sync_deposits()["starting_capital_usd"] == 200.0
 
     rej = d.place_order(OrderIntent("NVDA", "BUY", amount=40, reason="no stop"))
     assert not rej["ok"] and fake.trades == []
@@ -189,12 +190,12 @@ def test_live_flow_buy_stop_hit_sell(fake, tmp_path):
     assert d.raise_stop("NVDA", 95)["ok"]
 
     fake.prices["NVDA"] = 120.0
-    d._price_cache.clear()
+    d._quote_cache.clear()
     kinds = {a["kind"] for a in d.watch()["alerts"]}
     assert "target_hit" in kinds
 
     fake.prices["NVDA"] = 94.0
-    d._price_cache.clear()
+    d._quote_cache.clear()
     out = d.execute_stops()
     assert out["executed"][0]["ok"]
     assert fake.trades[-1]["direction"] == "SELL" and fake.positions["NVDA"] == pytest.approx(0)
@@ -204,7 +205,7 @@ def test_live_flow_buy_stop_hit_sell(fake, tmp_path):
     fake.cash += 100
     fake.deposits.append({"id": "dep1", "type": "DEPOSIT", "status": "COMPLETED", "amount": 100, "currency": "USD"})
     res = d.sync_deposits()
-    assert res["total"] == 100
+    assert res["total_usd"] == 100
     perf = d.performance()
     assert perf["total_deposited"] == 300
     # lost 40 * (1 - 94/100) = 2.40 on 200 -> -1.2%

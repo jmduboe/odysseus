@@ -14,7 +14,7 @@ Una vez por semana (sábado o domingo) para alimentar el plan del lunes, y cuand
 
 ## Procedure
 1. Buscá empresas de inteligencia artificial, centros de datos (chips, redes, refrigeración, REITs de data centers) y energía (utilities, nuclear, gas, redes eléctricas) que cayeron 20% o más desde su máximo sin que se rompan sus fundamentals.
-2. Confirmá con `desk_search_assets` / `desk_asset` que se pueden operar en Wallbit y anotá el precio actual.
+2. Confirmá con `desk_search_assets` / `desk_asset` que se pueden operar en el broker y anotá el precio actual. Con IOL tiene que existir el CEDEAR y tener volumen razonable; la zona de compra, el stop y los objetivos van en ARS del CEDEAR (podés derivarlos del precio en USD por el CCL de `desk_account.usd_rate`).
 3. Armá la ficha con datos de fuentes confiables (10-K/10-Q, earnings, sitios de datos financieros):
    - Qué hace la empresa.
    - Crecimiento de ventas y de ganancias (interanual y tendencia).
