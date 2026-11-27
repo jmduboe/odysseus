@@ -1,0 +1,43 @@
+# Universo fijo para backtest: CEDEARs grandes y líquidos en BYMA, de todos los
+# sectores (no solo IA). Criterio: megacaps del S&P 500 con CEDEAR operado desde
+# antes de 2020, + MELI. No se agregan tickers por "gusto": así se limita el sesgo.
+# Tecnología
+AAPL
+MSFT
+NVDA
+GOOGL
+AMZN
+META
+TSLA
+AMD
+INTC
+QCOM
+ORCL
+ADBE
+NFLX
+# Finanzas
+JPM
+BAC
+GS
+V
+MA
+# Salud
+JNJ
+PFE
+MRK
+ABBV
+# Consumo
+KO
+PEP
+WMT
+PG
+MCD
+NKE
+DIS
+# Energía e industria
+XOM
+CVX
+CAT
+BA
+# Latam
+MELI

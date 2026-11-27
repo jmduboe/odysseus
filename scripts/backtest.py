@@ -38,7 +38,7 @@ def _parse_value(v: str):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--strategy", default="trend_pullback", choices=sorted(STRATEGIES))
-    ap.add_argument("--symbols", required=True, help="comma separated")
+    ap.add_argument("--symbols", required=True, help="comma separated, or @file (one per line, # comments)")
     ap.add_argument("--start", required=True)
     ap.add_argument("--end", default=date.today().isoformat())
     ap.add_argument("--source", default="iol", choices=["iol", "csv"])
@@ -61,7 +61,11 @@ def main() -> int:
     ap.add_argument("--out", help="write the markdown report here")
     a = ap.parse_args()
 
-    symbols = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
+    if a.symbols.startswith("@"):
+        lines = Path(a.symbols[1:]).read_text(encoding="utf-8").splitlines()
+        symbols = [x.split("#")[0].strip().upper() for x in lines if x.split("#")[0].strip()]
+    else:
+        symbols = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
     data, bench, currency = load_data(symbols, date.fromisoformat(a.start), date.fromisoformat(a.end),
                                       source=a.source, csv_dir=a.csv_dir, benchmark=a.benchmark or None,
                                       usd=not a.no_usd)
